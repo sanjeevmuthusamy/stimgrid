@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- `stimgrid check FILE --fix OUT` and `fix_text()` in Python: write a corrected copy of an Intan RHX,
+  MC_Stimulus ASCII or PlexStim `variable` file, with each unbalanced pulse replaced by its nearest
+  exactly balanced one. The checked file is never changed and an existing OUT is never overwritten.
+  Only unbalanced pulses change; in MC_Stimulus and PlexStim files the rest after a fixed pulse is
+  adjusted so the next pulse starts on time. Pulses that cannot be fixed are left as they were, with
+  the reason, and the new file is checked again before it is reported.
+- Wording: the README, package description, CITATION.cff and Zenodo metadata now say stimgrid reports
+  the pulse after rounding to the device's steps, rather than what is "actually delivered"; electrode
+  and hardware effects are not modelled.
+- README: the link to `examples/balance_distance.py` no longer runs into the punctuation after it,
+  which some link readers took as part of the address.
+
 ## 0.7.0
 
 - New command `stimgrid design` and function `design()`: give the charge per phase and the phase ratio

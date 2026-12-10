@@ -4,6 +4,7 @@
   stimgrid quick ...      fit a pulse given as flags
   stimgrid design ...     list exactly balanced pulses on the grid for a charge and phase ratio
   stimgrid check FILE     check an existing Intan RHX, MC_Stimulus or PlexStim pattern file
+                          (--fix OUT also writes a corrected copy; the original is not changed)
   stimgrid devices        list the built-in device presets
 
 fit, quick and check take --electrode-diameter-um (or --electrode-area-um2) to also
@@ -22,16 +23,18 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import os
 import sys
 from typing import List, Optional
 
 from . import __version__
-from .check import KINDS, CheckError, CheckReport, check_file
+from .check import KINDS, CheckError, CheckReport, check_file, check_text
 from .design import DesignReport, design
 from .devices import PRESETS, Device, override, preset
 from .electrode import Density, Electrode
 from .formats import FORMATS, ExportError, export
 from .fit import Delivered, FitReport, Pulse, Rates, fit
+from .fix import FixResult, fix_text
 from .loader import InputError, from_dict, read_json
 from .plot import pulse_svg
 from .protocol import USES, ProtocolReport, fit_protocol, is_protocol, protocol_from_dict
@@ -318,16 +321,67 @@ def render_check(report: CheckReport, path: str) -> str:
     return "\n".join(lines)
 
 
-def _emit_check(report: CheckReport, path: str, fmt: str, strict: bool) -> int:
+def render_fix(result: FixResult, out: str) -> str:
+    if not result.changed:
+        lines = ["", "fix: nothing was changed, so no file was written"]
+    else:
+        lines = ["", f"fix: wrote {out} (the original file is unchanged)"]
+        for c in result.changes:
+            label = f"{'channel ' if c.channel.isdigit() else ''}{c.channel}"
+            lines.append(f"  {label}: {c.count} pulse{'s' if c.count != 1 else ''} changed")
+            lines.append(_row("was", c.before, "file"))
+            lines.append(_row("now", c.after, "file"))
+    for channel, why in result.left:
+        lines.append(f"  not fixed: {'channel ' if channel.isdigit() else ''}{channel}: {why}")
+    if result.after is not None:
+        a = result.after
+        lines.append(f"  check of {out}: {len(a.checked)} channel(s) checked, {len(a.unbalanced)} not balanced; "
+                     f"result: {'OK' if a.ok else 'NOT OK'}")
+    if result.changed:
+        lines.append("  A fixed pulse can carry more or less charge per phase than the file did (see 'vs file'). "
+                     "Load the new file in the stimulator's software and check its values before you use it.")
+    return "\n".join(lines)
+
+
+def _warnings(report: CheckReport) -> bool:
+    return any(i.severity == "warning" for c in report.channels
+               for i in c.issues + [j for p in c.pulses for j in p.report.issues if j.code != "SG201"])
+
+
+def _emit_check(report: CheckReport, path: str, fmt: str, strict: bool, fixed: Optional[FixResult] = None,
+                out: Optional[str] = None) -> int:
     if fmt == "json":
         data = report.to_dict()
         data.update({"tool": "stimgrid", "tool_version": __version__, "file": path, "note": NOTE})
+        if fixed is not None:
+            data["fix"] = dict(fixed.to_dict(), file=out if fixed.changed else None)
         print(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False))
     else:
-        print(render_check(report, path))
-    warnings = any(i.severity == "warning" for c in report.channels
-                   for i in c.issues + [j for p in c.pulses for j in p.report.issues if j.code != "SG201"])
-    return EXIT_ISSUES if (not report.ok or (strict and warnings)) else EXIT_OK
+        text = render_check(report, path)
+        if fixed is not None:
+            text = text.replace("\n" + NOTE, "") + render_fix(fixed, out) + "\n" + NOTE
+        print(text)
+    final = fixed.after if fixed is not None and fixed.after is not None else report
+    return EXIT_ISSUES if (not final.ok or (strict and _warnings(final))) else EXIT_OK
+
+
+def _run_check(args: argparse.Namespace) -> int:
+    options = dict(sample_rate_hz=args.sample_rate_hz, step_ua=args.step_ua, device=args.device,
+                   range_ua=args.range_ua, max_imbalance=args.max_imbalance, electrode=_electrode(args))
+    if not args.fix:
+        return _emit_check(check_file(args.file, args.kind, **options), args.file, args.format, args.strict)
+    if os.path.exists(args.fix):
+        if os.path.exists(args.file) and os.path.samefile(args.fix, args.file):
+            raise CheckError("--fix must name a new file; stimgrid never changes the file it checks")
+        raise CheckError(f"{args.fix} already exists; give --fix a new file name")
+    with open(args.file, encoding="utf-8-sig") as fh:
+        text = fh.read()
+    report = check_text(text, args.kind, **options)
+    result = fix_text(text, args.kind, report=report, **options)
+    if result.changed:
+        with open(args.fix, "x", encoding="utf-8", newline="") as fh:  # "x": never overwrite
+            fh.write(result.text)
+    return _emit_check(report, args.file, args.format, args.strict, result, args.fix)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -412,6 +466,8 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--max-imbalance", type=float, default=0.0)
     c.add_argument("--format", choices=("text", "json"), default="text")
     c.add_argument("--strict", action="store_true", help="treat warnings as failures (exit code 1)")
+    c.add_argument("--fix", metavar="OUT", help="also write a copy with each unbalanced pulse replaced by its "
+                                                "nearest balanced one (OUT must not exist yet)")
     electrode(c)
 
     sub.add_parser("devices", help="list the built-in device presets")
@@ -495,10 +551,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _write_plot(args.plot, pulse_svg(report.best.pulse, title=title))
             return _emit_design(report, args.format, args.strict)
         if args.command == "check":
-            report = check_file(args.file, args.kind, sample_rate_hz=args.sample_rate_hz, step_ua=args.step_ua,
-                                device=args.device, range_ua=args.range_ua, max_imbalance=args.max_imbalance,
-                                electrode=_electrode(args))
-            return _emit_check(report, args.file, args.format, args.strict)
+            return _run_check(args)
         if args.command == "fit":
             data = read_json(args.file)
             if is_protocol(data):

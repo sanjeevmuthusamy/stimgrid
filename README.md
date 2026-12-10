@@ -7,8 +7,8 @@ a fixed clock, so every value gets rounded. For an asymmetric pulse (for example
 phase and a long weak recharge phase) that rounding quietly breaks the charge balance you designed. A
 rate of 130 Hz may also become 129.87 Hz.
 
-stimgrid shows what your device will actually deliver, and finds the nearest pulse on the device's grid
-whose two phases carry exactly equal charge. Pure Python, no dependencies.
+stimgrid shows the pulse your device produces once every value is rounded to its steps, and finds the
+nearest pulse on the device's grid whose two phases carry exactly equal charge. Pure Python, no dependencies.
 
 For electrical neurostimulation and microstimulation on multi-electrode arrays (MEAs), microelectrodes
 and neural interfaces, with presets for the Intan RHS2116, Multi Channel Systems STG4000 and STG5,
@@ -154,7 +154,7 @@ close, but not always.
 On an Intan RHS2116 with 1 µA steps at 30,000 samples/s, 47 µA × 100 µs then 11 µA × 430 µs rounds to a
 1.4% imbalance. The balanced pulse is 48 µA × 100 µs then 12 µA × 400 µs: one current step on each
 phase and one time step on the second, with 2.1% more charge. Across 2,000 random asymmetric pulses on
-the same grid ([`examples/balance_distance.py`](https://github.com/sanjeevmuthusamy/stimgrid/blob/main/examples/balance_distance.py)):
+the same grid ([`examples/balance_distance.py`](https://github.com/sanjeevmuthusamy/stimgrid/blob/main/examples/balance_distance.py "The script that makes this table")):
 
 | How far the balanced pulse moves | Median | 90% of pulses | Worst |
 |---|---|---|---|
@@ -374,6 +374,7 @@ and 1 otherwise, so `stimgrid check` can run in a script before each experiment.
 | Flag | Meaning |
 |---|---|
 | `--format json` | The full result as JSON |
+| `--fix OUT` | Also write a corrected copy to OUT (see [Fix a file](#fix-a-file)) |
 | `--max-imbalance 0.001` | Accept up to 0.1% imbalance as balanced |
 | `--strict` | Also fail on warnings |
 | `--sample-rate-hz`, `--step-ua` | Intan RHX: only needed if the file leaves them out |
@@ -390,6 +391,47 @@ user guide gives no exact figure. A shaped waveform, such as a recorded spike, i
 only its total net charge is checked. Values PlexStim would not accept are flagged (SG405): more than
 499 pairs (999 values in a `fixed` file), durations that are not whole µs from 1 to 65,535, or
 amplitudes that are not whole nA within ±1,000,000.
+
+### Fix a file
+
+`--fix OUT` also writes a corrected copy of the file, with each unbalanced pulse replaced by its nearest
+exactly balanced one. The file you check is never changed, and stimgrid refuses to write over a file
+that already exists:
+
+```bash
+stimgrid check stim.xml --fix stim-balanced.xml
+```
+
+```
+fix: wrote stim-balanced.xml (the original file is unchanged)
+  A-000: 100 pulses changed
+  was       7.3 µA x 133.333 µs | gap 0 µs | 1.9 µA x 466.667 µs
+            charge 0.97333 nC (+13.96% vs file), net 0.08667 nC, imbalance 8.9041%
+  now       7.2 µA x 100 µs | gap 0 µs | 1.8 µA x 400 µs
+            charge 0.72 nC (-15.70% vs file), net 0 nC, imbalance 0.0000%
+  check of stim-balanced.xml: 1 channel(s) checked, 0 not balanced; result: OK
+  A fixed pulse can carry more or less charge per phase than the file did (see 'vs file'). Load the new file in the stimulator's software and check its values before you use it.
+```
+
+- **Only unbalanced pulses change.** Balanced pulses, channels that are off or skipped, and everything
+  else in the file stay as they were. In an RHX file only the four phase values of the affected
+  channels are rewritten; polarity, train period, triggers and the rest of the XML are kept.
+- **The timing between pulses is kept.** In MC_Stimulus and PlexStim files, the zero-current rest after
+  a fixed pulse is shortened or lengthened by as much as the pulse changed, so the next pulse starts
+  when it did before.
+- **Some pulses are left as they are**, with the reason: when no exactly balanced pulse is found, when
+  the balanced pulse would not fit in the train period or before the next pulse, in a PlexStim `fixed`
+  pattern (every value has the same duration) or a shaped waveform, or when the channel has an error
+  that balancing does not fix.
+- **The new file is checked again** before stimgrid reports it, and the exit code follows that check:
+  0 when the corrected file is balanced and nothing would stop it working.
+- **The charge per phase can change**, by as much as the `balanced` line shows (here -15.7%). Look at
+  the `vs file` figures, and load the new file in the stimulator's software to check its values before
+  you use it.
+
+A PlexStim pattern is fixed at its own resolution, whole nA and µs, as it is checked, so a fixed pattern
+can differ from the original by a few nA, below the hardware's resolution of about 30 nA. In Python,
+`fix_text(text)` returns the corrected text, the changes and the new check.
 
 ## Whole protocols
 

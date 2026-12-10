@@ -4,7 +4,7 @@ type: software
 title: "stimgrid"
 abstract: >-
   Fits planned electrical stimulation pulses to a stimulator's real amplitude and
-  timing resolution, reports what is actually delivered, and finds the nearest
+  timing resolution, reports the pulse after that rounding, and finds the nearest
   exactly charge-balanced pulse on the device grid.
 authors:
   - family-names: "Muthusamy"
