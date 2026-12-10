@@ -90,8 +90,26 @@ footer { margin-top: 28px; color: var(--muted); font-size: 13px; }
       <div class="tabs" id="tabs" hidden role="tablist">
         <button type="button" role="tab" data-mode="fit" aria-selected="true">Fit a pulse</button>
         <button type="button" role="tab" data-mode="design" aria-selected="false">Design a pulse</button>
+        <button type="button" role="tab" data-mode="check" aria-selected="false" id="check-tab" hidden>Check a file</button>
       </div>
-      <fieldset>
+      <fieldset id="check-fields" hidden>
+        <legend>File</legend>
+        <p class="hint">An Intan RHX stimulation-settings file (.xml), an MC_Stimulus ASCII file (.txt) or a PlexStim
+          pattern (.pat). The file is read by this page in your browser and is not uploaded anywhere.</p>
+        <label><span>Stimulation file</span><input type="file" id="check_file" accept=".xml,.txt,.dat,.pat,text/plain,text/xml"></label>
+        <div class="hint" id="check-name" style="margin-bottom:10px"></div>
+        <label><span>MC_Stimulus files only: stimulator</span>
+          <select id="check_device"><option value="">from the file (STG4000 for II, STG5 for III)</option>
+            <option value="mcs-stg4000">mcs-stg4000</option><option value="mcs-stg5">mcs-stg5</option></select></label>
+        <div class="row">
+          <label><span>Largest charge change for a fix (%)</span><input type="number" id="max_change_pct" step="any" min="0" placeholder="no limit"></label>
+          <label><span>Fix with</span><select id="fix_use"><option value="balanced">nearest balanced pulse</option>
+            <option value="option-1">option 1</option><option value="option-2">option 2</option><option value="option-3">option 3</option></select></label>
+        </div>
+        <p class="hint">Unbalanced pulses are replaced in a copy you can download; your file is not changed.
+          A pulse whose fix would change its charge per phase by more than the limit is left as it is.</p>
+      </fieldset>
+      <fieldset id="device-fields">
         <legend>Device</legend>
         <label><span>Stimulator</span>
           <select id="device"></select></label>
@@ -158,9 +176,10 @@ footer { margin-top: 28px; color: var(--muted); font-size: 13px; }
         <div class="summary" id="summary"></div>
         <ul class="issues" id="issues"></ul>
         <div id="design-table"></div>
+        <div id="check-out"></div>
         <svg class="wave" id="wave" viewBox="0 0 600 180" role="img" aria-label="Planned and fitted pulse"></svg>
-        <div class="legend"><span id="plan-key"><i style="border-color:var(--plan);border-top-style:dashed"></i>plan</span>
-          <span><i style="border-color:var(--best)"></i>best pulse on the device</span></div>
+        <div class="legend"><span id="plan-key"><i style="border-color:var(--plan);border-top-style:dashed"></i><span id="plan-label">plan</span></span>
+          <span><i style="border-color:var(--best)"></i><span id="best-label">best pulse on the device</span></span></div>
         <h2>Same as the command line</h2>
         <div class="cmd"><pre id="command"></pre><button type="button" id="copy">Copy</button></div>
         <details open><summary>Full report</summary><pre id="report"></pre></details>
@@ -203,7 +222,7 @@ def presets():
         params = {k: f"{p.default:g}" for k, p in inspect.signature(make).parameters.items()}
         out[name] = params
     return json.dumps({"presets": out, "options": OPTIONS, "version": stimgrid.__version__,
-                       "design": hasattr(stimgrid, "design")})
+                       "design": hasattr(stimgrid, "design"), "fix": hasattr(stimgrid, "fix_text")})
 
 def describe(name, options):
     try:
@@ -225,9 +244,47 @@ def run(argv_json):
                 code = e.code if isinstance(e.code, int) else 2
         results[fmt] = {"code": code, "out": buf.getvalue()}
     return json.dumps(results)
+
+def run_check(text, argv_json):
+    # The file lives only in this page's memory (Pyodide's in-browser file system).
+    import os
+    argv = json.loads(argv_json)
+    name, out = argv[1], argv[3]
+    os.makedirs("/stimgrid-files", exist_ok=True)
+    os.chdir("/stimgrid-files")
+    with open(name, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    results, fixed = {}, None
+    for fmt in ("json", "text"):
+        if os.path.exists(out):
+            os.remove(out)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            try:
+                code = main(argv + ["--format", fmt])
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else 2
+        results[fmt] = {"code": code, "out": buf.getvalue()}
+        if fixed is None and os.path.exists(out):
+            with open(out, encoding="utf-8") as fh:
+                fixed = fh.read()
+    for f in (name, out):
+        if os.path.exists(f):
+            os.remove(f)
+    results["fixed"] = fixed
+    return json.dumps(results)
 `;
 
-let py = null, meta = null, mode = "fit", designData = null;
+let py = null, meta = null, mode = "fit", designData = null, checkFile = null;
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const EXAMPLE_FILE = { name: "example-stim.xml", text: `<?xml version="1.0" encoding="UTF-8"?>
+<IntanRHX Version="3.5.2" Type="ControllerStimRecord" SampleRateHertz="30000" StimStepSizeMicroAmps="0.1">
+    <StimParameters>
+        <StimChannel NativeChannelName="A-000" StimEnabled="True" Shape="Biphasic" Polarity="NegativeFirst" FirstPhaseDurationMicroseconds="117" SecondPhaseDurationMicroseconds="450" FirstPhaseAmplitudeMicroAmps="7.3" SecondPhaseAmplitudeMicroAmps="1.9" PulseOrTrain="PulseTrain" NumberOfStimPulses="100" PulseTrainPeriodMicroseconds="25000"/>
+        <StimChannel NativeChannelName="A-001" StimEnabled="True" Shape="Biphasic" Polarity="NegativeFirst" FirstPhaseDurationMicroseconds="100" SecondPhaseDurationMicroseconds="100" FirstPhaseAmplitudeMicroAmps="10" SecondPhaseAmplitudeMicroAmps="10" PulseOrTrain="SinglePulse"/>
+    </StimParameters>
+</IntanRHX>
+` };
 const DESIGN_FIELDS = ["charge_nc", "ratio", "d_width_us", "d_gap_us", "count"];
 const DESIGN_EXAMPLE = { mode: "design", device: "intan-rhs2116", step_ua: "1", sample_rate_hz: "30000",
                          charge_nc: "4.7", ratio: "4", d_width_us: "100", d_gap_us: "0", count: "5" };
@@ -294,12 +351,15 @@ function describeDevice() {
 }
 
 function setMode(m) {
-  mode = (m === "design" && meta && meta.design) ? "design" : "fit";
+  mode = (m === "design" && meta && meta.design) ? "design" : (m === "check" && meta && meta.fix) ? "check" : "fit";
   for (const b of document.querySelectorAll("#tabs button")) b.setAttribute("aria-selected", String(b.dataset.mode === mode));
   $("design-fields").hidden = mode !== "design";
-  $("fit-fields").hidden = mode === "design";
-  $("electrode-fields").hidden = mode === "design";
-  $("run").textContent = mode === "design" ? "Design pulses" : "Fit pulse";
+  $("check-fields").hidden = mode !== "check";
+  $("device-fields").hidden = mode === "check";
+  $("fit-fields").hidden = mode !== "fit";
+  $("electrode-fields").hidden = mode !== "fit";
+  $("run").textContent = { design: "Design pulses", check: "Check file", fit: "Fit pulse" }[mode];
+  $("example").textContent = mode === "check" ? "Example file" : "Example";
 }
 
 function deviceArgs(a) {
@@ -312,7 +372,26 @@ function deviceArgs(a) {
   }
 }
 
+function safeName(name) {
+  const clean = (name || "stim.xml").replace(/[^\w.\-]+/g, "_").replace(/^\.+/, "") || "stim.xml";
+  return clean.slice(-80);
+}
+
+function fixedName(name) {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? `${name.slice(0, dot)}-balanced${name.slice(dot)}` : `${name}-balanced`;
+}
+
 function argv() {
+  if (mode === "check") {
+    const name = safeName(checkFile ? checkFile.name : "stim.xml");
+    const a = ["check", name, "--fix", fixedName(name)];
+    if ($("check_device").value) a.push("--device", $("check_device").value);
+    const pctLimit = $("max_change_pct").value;
+    if (pctLimit !== "") a.push("--max-charge-change", String(Number(pctLimit) / 100));
+    if ($("fix_use").value !== "balanced") a.push("--use", $("fix_use").value);
+    return a;
+  }
   if (mode === "design") {
     const a = ["design"];
     deviceArgs(a);
@@ -381,10 +460,13 @@ function show(results, args) {
   $("issues").innerHTML = "";
   let data = null;
   try { data = JSON.parse(results.json.out); } catch (e) { /* usage error: plain text only */ }
+  $("check-out").innerHTML = "";
+  $("plan-label").textContent = "plan"; $("best-label").textContent = "best pulse on the device";
   if (!data) {
     const msg = results.text.out.trim().split("\n").filter((l) => !l.startsWith("usage:")).pop() || "";
-    $("summary").innerHTML = `<b class="err">Could not ${mode === "design" ? "design pulses" : "fit this pulse"}.</b> `;
-    $("summary").append(msg.replace(/^stimgrid( quick| design)?: (error: )?/, ""));
+    const what = { design: "design pulses", check: "check this file", fit: "fit this pulse" }[mode];
+    $("summary").innerHTML = `<b class="err">Could not ${what}.</b> `;
+    $("summary").append(msg.replace(/^stimgrid( quick| design| check)?: (error: )?/, ""));
     $("design-table").innerHTML = "";
     $("wave").innerHTML = ""; $("wave").style.display = "none"; document.querySelector(".legend").style.display = "none";
     $("report").textContent = results.text.out.trim().split("\n").filter((l) => !l.startsWith("usage:")).join("\n") || "Check the inputs.";
@@ -394,6 +476,11 @@ function show(results, args) {
   if (mode === "design") {
     renderIssues(data.issues);
     showDesign(data);
+    return;
+  }
+  if (mode === "check") {
+    $("design-table").innerHTML = "";
+    showCheck(data, results.fixed);
     return;
   }
   const best = data.balanced || data.rounded;
@@ -451,12 +538,77 @@ function showDesign(data) {
   pick(0);
 }
 
+function esc(text) {
+  const d = document.createElement("div"); d.textContent = String(text); return d.innerHTML;
+}
+
+function pulseText(p) {
+  if (!p) return "-";
+  const second = p.biphasic === false ? "" : `, then ${fmt(p.second_amplitude_ua)} µA × ${fmt(p.second_width_us)} µs`;
+  return `${fmt(p.amplitude_ua)} µA × ${fmt(p.width_us)} µs${p.gap_us ? ` (gap ${fmt(p.gap_us)} µs)` : ""}${second}`;
+}
+
+function showCheck(data, fixed) {
+  const checked = data.channels.filter((c) => c.status === "checked");
+  const bad = checked.filter((c) => !c.balanced);
+  const fix = data.fix || { changed: false, changes: [], not_fixed: [] };
+  $("summary").innerHTML = `<b class="${data.ok ? "ok" : "err"}">${data.ok ? "Balanced" : bad.length ? "Not balanced" : "Problems found"}</b>: ` +
+    `${checked.length} channel${checked.length === 1 ? "" : "s"} checked, ${bad.length} not balanced ` +
+    `(${esc(data.description)}).`;
+  const issues = [];
+  for (const c of data.channels) {
+    for (const i of c.issues) issues.push({ ...i, message: `${c.channel}: ${i.message}` });
+    for (const p of c.pulses) for (const i of p.fit.issues) if (i.code !== "SG201") issues.push({ ...i, message: `${c.channel}: ${i.message}` });
+  }
+  renderIssues(issues);
+  const rows = data.channels.map((c) => {
+    if (c.status !== "checked") return `<tr><td>${esc(c.channel)}</td><td colspan="2" class="hint">${esc(c.status)}: ${esc(c.note)}</td></tr>`;
+    const pulses = c.pulses.map((p) => `<span class="nw">${pulseText(p.fit.target)}</span> <span class="hint">× ${p.count}</span>`).join("<br>");
+    return `<tr><td>${esc(c.channel)}</td><td>${pulses || esc(c.note)}</td>` +
+      `<td><b class="${c.balanced ? "ok" : "err"}">${c.balanced ? "balanced" : "not balanced"}</b><br>` +
+      `<span class="hint">net ${fmt(c.net_charge_nc, 4)} nC</span></td></tr>`;
+  });
+  let html = `<div style="overflow-x:auto"><table class="opts"><thead><tr><th>Channel</th><th>Pulses in the file</th>` +
+    `<th>Charge</th></tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+  if (fix.changed && fixed != null) {
+    const items = fix.changes.map((c) => `<li><b>${esc(c.channel)}</b>, ${c.count} pulse${c.count === 1 ? "" : "s"}: ` +
+      `${pulseText(c.before)} becomes ${pulseText(c.after)} (charge per phase ${pct(c.charge_change)} versus the file)</li>`);
+    html += `<h2>Corrected copy</h2><ul class="alts">${items.join("")}</ul>` +
+      `<p class="hint">The corrected copy checks as ${fix.ok_after ? "balanced" : "<b class=\"err\">still not fully balanced</b>"}. ` +
+      `Load it in the stimulator's software and check its values before you use it.</p>` +
+      `<div class="buttons"><button type="button" class="primary" id="download">Download ${esc(fix.file)}</button></div>`;
+  } else if (!bad.length) {
+    html += `<p class="hint">Nothing to fix.</p>`;
+  }
+  if (fix.not_fixed.length) {
+    html += `<p class="hint">Left as it is:</p><ul class="alts">` +
+      fix.not_fixed.map((n) => `<li>${esc(n.channel)}: ${esc(n.reason)}</li>`).join("") + `</ul>`;
+  }
+  $("check-out").innerHTML = html;
+  if (fix.changed && fixed != null) {
+    $("download").addEventListener("click", () => {
+      const url = URL.createObjectURL(new Blob([fixed], { type: "text/plain" }));
+      const a = document.createElement("a");
+      a.href = url; a.download = fix.file; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+    const first = fix.changes[0];
+    const shape = (p) => ({ ...p, biphasic: p.biphasic !== false });  // the JSON leaves biphasic out when it is true
+    $("plan-label").textContent = "in the file (as delivered)"; $("best-label").textContent = "corrected";
+    $("plan-key").style.display = "";
+    drawWave(shape(first.before), shape(first.after));
+  } else {
+    $("wave").style.display = "none"; document.querySelector(".legend").style.display = "none";
+  }
+}
+
 function pick(i) {
   for (const tr of $("design-table").querySelectorAll("tr.pick")) tr.classList.toggle("chosen", Number(tr.dataset.i) === i);
   drawWave(null, designData.options[i].pulse);
 }
 
 function state() {
+  if (mode === "check") return { mode: "check" };  // the file itself is never put in the link
   const s = { device: $("device").value, ...deviceOptions() };
   if (mode === "design") {
     s.mode = "design";
@@ -492,8 +644,14 @@ function apply(s) {
 function fitNow() {
   const args = argv();
   history.replaceState(null, "", "#" + new URLSearchParams(state()).toString());
+  if (mode === "check" && !checkFile) {
+    $("result").hidden = true;
+    $("status").textContent = "Choose a stimulation file, or press Example file.";
+    return;
+  }
   try {
-    show(JSON.parse(py.globals.get("run")(JSON.stringify(args))), args);
+    if (mode === "check") show(JSON.parse(py.globals.get("run_check")(checkFile.text, JSON.stringify(args))), args);
+    else show(JSON.parse(py.globals.get("run")(JSON.stringify(args))), args);
   } catch (e) {
     $("status").textContent = "Something went wrong running stimgrid: " + e.message;
   }
@@ -521,7 +679,20 @@ async function start() {
   sel.addEventListener("change", () => { buildDeviceOptions(sel.value); describeDevice(); });
   $("monophasic").addEventListener("change", () => { $("second").hidden = $("monophasic").checked; });
   $("form").addEventListener("submit", (e) => { e.preventDefault(); fitNow(); });
-  $("example").addEventListener("click", () => { apply(mode === "design" ? DESIGN_EXAMPLE : EXAMPLE); fitNow(); });
+  $("example").addEventListener("click", () => {
+    if (mode === "check") { checkFile = EXAMPLE_FILE; $("check_file").value = ""; $("check-name").textContent = `Using ${EXAMPLE_FILE.name}, a two-channel RHX example.`; fitNow(); return; }
+    apply(mode === "design" ? DESIGN_EXAMPLE : EXAMPLE); fitNow();
+  });
+  $("check_file").addEventListener("change", () => {
+    const f = $("check_file").files[0];
+    if (!f) return;
+    if (f.size > MAX_FILE_BYTES) { checkFile = null; $("check-name").textContent = "That file is over 5 MB; stimulation files are much smaller."; return; }
+    const reader = new FileReader();
+    reader.onload = () => { checkFile = { name: f.name, text: String(reader.result) }; $("check-name").textContent = ""; fitNow(); };
+    reader.onerror = () => { checkFile = null; $("check-name").textContent = "Could not read that file."; };
+    reader.readAsText(f);
+  });
+  $("check-tab").hidden = !meta.fix;
   if (meta.design) {
     $("tabs").hidden = false;
     for (const b of document.querySelectorAll("#tabs button")) b.addEventListener("click", () => { setMode(b.dataset.mode); fitNow(); });
@@ -532,7 +703,8 @@ async function start() {
     setTimeout(() => { $("copy").textContent = "Copy"; }, 1500);
   });
   const fromHash = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
-  apply(Object.keys(fromHash).length ? fromHash : EXAMPLE);
+  apply(Object.keys(fromHash).length && fromHash.mode !== "check" ? fromHash : EXAMPLE);
+  if (fromHash.mode === "check") setMode("check");
   $("run").disabled = false;
   fitNow();
 }

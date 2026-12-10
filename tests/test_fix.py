@@ -183,6 +183,45 @@ class PatFixTests(unittest.TestCase):
         self.assertTrue(all(int(x) <= 65535 for x in result.text.splitlines()[2::2]))
 
 
+INTAN_TRAIN = rhx(f'NativeChannelName="A-000" StimEnabled="True" {ASYM} PulseOrTrain="PulseTrain" '
+                  'NumberOfStimPulses="100" PulseTrainPeriodMicroseconds="25000"')
+
+
+class ChoiceTests(unittest.TestCase):
+    def test_charge_limit_leaves_the_pulse(self):
+        result = fix_text(INTAN_TRAIN, max_charge_change=0.05)  # the balanced pulse is -15.7%
+        self.assertFalse(result.changed)
+        self.assertEqual(result.text, INTAN_TRAIN)
+        self.assertIn("-15.7%, more than the 5.0% allowed", result.left[0][1])
+        self.assertTrue(fix_text(INTAN_TRAIN, max_charge_change=0.16).changed)
+
+    def test_option_n(self):
+        before = check_text(INTAN_TRAIN).checked[0].pulses[0].report
+        result = fix_text(INTAN_TRAIN, use="option-1")
+        self.assertTrue(result.after.ok)
+        self.assertEqual(result.changes[0].after.as_pulse(), before.alternatives[0].as_pulse())
+        self.assertIn("SecondPhaseDurationMicroseconds='533.333333'", result.text)
+        result = fix_text(INTAN_TRAIN, use="option-9")
+        self.assertFalse(result.changed)
+        self.assertIn("option-9 was asked for", result.left[0][1])
+
+    def test_limit_applies_per_pulse_in_a_channel(self):
+        # the first shape fixes with a small change; the second needs a large one and stays as it is
+        text = mcs([(-7.3, 120), (1.9, 460), (0, 7120), (-1.4, 60), (0.2, 140), (0, 7000)])
+        result = fix_text(text, max_charge_change=0.02)  # 7.3 µA: -1.4%; 1.4 µA: -14.3%
+        self.assertEqual(len(result.changes), 1)
+        self.assertEqual(rows_of(result.text)[:3], [(-7.2, 120), (1.8, 480), (0, 7100)])
+        self.assertEqual(rows_of(result.text)[3:5], [(-1.4, 60), (0.2, 140)])
+        self.assertIn("is left as it is", result.left[0][1])
+        self.assertFalse(result.after.ok)  # the file is still not fully balanced, and says so
+
+    def test_bad_choices(self):
+        for kwargs in ({"use": "best"}, {"use": "option-0"}, {"max_charge_change": -0.1},
+                       {"max_charge_change": float("nan")}):
+            with self.assertRaises(Exception):
+                fix_text(INTAN_TRAIN, **kwargs)
+
+
 class RandomFixTests(unittest.TestCase):
     def test_fixed_files_always_check_as_balanced(self):
         rng = random.Random(7)
@@ -197,7 +236,7 @@ class RandomFixTests(unittest.TestCase):
             text = mcs(pulses)
             result = fix_text(text)
             if result.changed:
-                self.assertTrue(result.after.ok, text)
+                self.assertTrue(result.after.ok or result.left, text)
                 self.assertEqual(sum(t for _, t in rows_of(result.text)), sum(t for _, t in rows_of(text)))
             else:
                 self.assertTrue(check_text(text).ok or result.left, text)
@@ -222,6 +261,19 @@ class FixCliTests(unittest.TestCase):
         with open(self.src) as fh:
             self.assertEqual(fh.read(), self.original)
         self.assertEqual(run("check", out).returncode, 0)
+
+    def test_choice_flags(self):
+        out = os.path.join(self.dir.name, "fixed.txt")
+        r = run("check", self.src, "--fix", out, "--max-charge-change", "0.001")
+        self.assertEqual(r.returncode, 1)  # nothing fixed, the original is still unbalanced
+        self.assertIn("more than the 0.1% allowed", r.stdout)
+        self.assertFalse(os.path.exists(out))
+        r = run("check", self.src, "--use", "option-1")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("work with --fix", r.stderr)
+        r = run("check", self.src, "--fix", out, "--use", "option-1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("option 1", run("check", self.src).stdout)  # check lists the options --use picks from
 
     def test_refuses_to_overwrite(self):
         r = run("check", self.src, "--fix", self.src)

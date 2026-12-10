@@ -39,8 +39,7 @@ class Change:
     def to_dict(self) -> dict:
         return {"channel": self.channel, "count": self.count, "before": self.before.as_pulse(),
                 "after": self.after.as_pulse(), "before_net_charge_nc": self.before.net_charge_nc,
-                "charge_change": self.after.first_charge_nc / self.before.first_charge_nc - 1
-                if self.before.first_charge_nc else None}
+                "charge_change": self.after.charge_change}  # charge per phase versus the file, as in the text
 
 
 @dataclass
@@ -60,19 +59,35 @@ class FixResult:
                 "ok_after": self.after.ok if self.after is not None else None}
 
 
-def fix_text(text: str, kind: Optional[str] = None, report: Optional[CheckReport] = None,
-             **options) -> FixResult:
-    """Corrected text for a file. options are check_text's (sample_rate_hz, step_ua, device, ...)."""
+@dataclass
+class _Choice:
+    use: str = "balanced"  # "balanced" (the nearest) or "option-N" (the Nth other balanced pulse)
+    max_change: Optional[float] = None  # largest accepted change in charge per phase, as a fraction
+    max_imbalance: float = 0.0
+
+
+def fix_text(text: str, kind: Optional[str] = None, report: Optional[CheckReport] = None, *,
+             use: str = "balanced", max_charge_change: Optional[float] = None, **options) -> FixResult:
+    """Corrected text for a file. options are check_text's (sample_rate_hz, step_ua, device, ...).
+
+    use: "balanced" writes the nearest balanced pulse; "option-N" the Nth alternative check lists.
+    max_charge_change: leave a pulse as it is when the fix would change its charge per phase (against
+        the file) by more than this fraction, for example 0.05 for 5%.
+    """
+    if not (use == "balanced" or re.fullmatch(r"option-[1-9]\d*", use or "")):
+        raise CheckError(f"use must be balanced or option-N (such as option-2), not {use!r}")
+    if max_charge_change is not None and not (max_charge_change >= 0 and max_charge_change < float("inf")):
+        raise CheckError("max_charge_change must be zero or a positive fraction, such as 0.05 for 5%")
     kind = kind or detect(text)
     options.pop("electrode", None)  # density does not change what is written
     report = report or check_text(text, kind, **options)
-    max_imbalance = options.get("max_imbalance", 0.0)
+    choice = _Choice(use, max_charge_change, options.get("max_imbalance", 0.0))
     if kind == "intan-rhx":
-        result = _fix_rhx(text, report)
+        result = _fix_rhx(text, report, choice)
     elif kind == "mcs-ascii":
-        result = _fix_mcs(text, report, max_imbalance)
+        result = _fix_mcs(text, report, choice)
     elif kind == "plexstim-pat":
-        result = _fix_pat(text, report, max_imbalance)
+        result = _fix_pat(text, report, choice)
     else:
         raise CheckError(f"unknown file kind {kind!r}")
     if result.changed:
@@ -82,14 +97,23 @@ def fix_text(text: str, kind: Optional[str] = None, report: Optional[CheckReport
     return result
 
 
-def _usable(report, max_imbalance: float) -> Optional[Delivered]:
-    """The balanced pulse to write, or None if there is none within max_imbalance."""
-    b = report.balanced
-    if b is None or b.imbalance > max_imbalance + _EPS:
-        return None
+def _usable(report, choice: _Choice) -> Tuple[Optional[Delivered], str]:
+    """The balanced pulse to write, or None and the reason there is none."""
     if any(i.severity == "error" and i.code not in ("SG201", "SG202") for i in report.issues):
-        return None
-    return b
+        return None, "the pulse has errors that a balanced pulse does not fix"
+    if choice.use == "balanced":
+        b = report.balanced
+    else:
+        n = int(choice.use.split("-")[1])
+        if n > len(report.alternatives):
+            return None, f"{choice.use} was asked for, but check lists {len(report.alternatives)} other option(s)"
+        b = report.alternatives[n - 1]
+    if b is None or b.imbalance > choice.max_imbalance + _EPS:
+        return None, "no exactly balanced pulse was found on the grid"
+    if choice.max_change is not None and abs(b.charge_change) > choice.max_change + _EPS:
+        return None, (f"the {'balanced pulse' if choice.use == 'balanced' else choice.use} would change charge per "
+                      f"phase by {b.charge_change:+.1%}, more than the {choice.max_change:.1%} allowed")
+    return b, ""
 
 
 # --- Intan RHX -----------------------------------------------------------------------------------------------------
@@ -98,7 +122,7 @@ _TAG = re.compile(r"<StimChannel\b[^>]*>", re.IGNORECASE)
 _ATTR = re.compile(r"""(\w+)(\s*=\s*)("[^"]*"|'[^']*')""")
 
 
-def _fix_rhx(text: str, report: CheckReport) -> FixResult:
+def _fix_rhx(text: str, report: CheckReport, choice: _Choice) -> FixResult:
     result = FixResult(text)
     tags = list(_TAG.finditer(text))
     if len(tags) != len(report.channels):
@@ -107,13 +131,13 @@ def _fix_rhx(text: str, report: CheckReport) -> FixResult:
     for m, ch in zip(tags, report.channels):
         tag = m.group(0)
         if ch.status == "checked" and not ch.balanced:
-            new_tag, why = _rhx_tag(tag, ch)
+            new_tag, why, b = _rhx_tag(tag, ch, choice)
             if why:
                 result.left.append((ch.channel, why))
             else:
                 tag = new_tag
                 p = ch.pulses[0]
-                result.changes.append(Change(ch.channel, p.count, p.report.rounded, p.report.balanced))
+                result.changes.append(Change(ch.channel, p.count, p.report.rounded, b))
         out += [text[pos:m.start()], tag]
         pos = m.end()
     out.append(text[pos:])
@@ -121,16 +145,16 @@ def _fix_rhx(text: str, report: CheckReport) -> FixResult:
     return result
 
 
-def _rhx_tag(tag: str, ch) -> Tuple[str, str]:
+def _rhx_tag(tag: str, ch, choice: _Choice) -> Tuple[str, str, Optional[Delivered]]:
     if any(i.severity == "error" for i in ch.issues) or len(ch.pulses) != 1:
-        return tag, "the channel has errors that a balanced pulse does not fix"
+        return tag, "the channel has errors that a balanced pulse does not fix", None
     p = ch.pulses[0]
-    b = _usable(p.report, p.report.max_imbalance)
+    b, why = _usable(p.report, choice)
     if b is None:
-        return tag, "no exactly balanced pulse was found on the grid"
+        return tag, why, None
     if p.period_us is not None and b.duration_us > p.period_us + _EPS:
         return tag, (f"the balanced pulse ({b.duration_us:.6g} µs) would be longer than the train period "
-                     f"({p.period_us:g} µs)")
+                     f"({p.period_us:g} µs)"), None
     values = {"firstphasedurationmicroseconds": b.width_us, "secondphasedurationmicroseconds": b.second_width_us,
               "firstphaseamplitudemicroamps": b.amplitude_ua, "secondphaseamplitudemicroamps": b.second_amplitude_ua}
 
@@ -141,12 +165,12 @@ def _rhx_tag(tag: str, ch) -> Tuple[str, str]:
         quote = m.group(3)[0]
         return f"{m.group(1)}{m.group(2)}{quote}{_num(values[key])}{quote}"
 
-    return _ATTR.sub(swap, tag), ""
+    return _ATTR.sub(swap, tag), "", b
 
 
 # --- rows of (µA, µs): MC_Stimulus and PlexStim --------------------------------------------------------------------
 
-def _fix_rows(name: str, rows: List[Tuple[float, float]], device, max_imbalance: float, result: FixResult,
+def _fix_rows(name: str, rows: List[Tuple[float, float]], device, choice: _Choice, result: FixResult,
               cache: Dict) -> Optional[List[Tuple[float, float]]]:
     """New rows for one channel, or None when nothing changed (or it cannot be fixed; see result.left)."""
     tokens: List[list] = []  # ["z", µs] or ["p", µA, µs]
@@ -191,13 +215,14 @@ def _fix_rows(name: str, rows: List[Tuple[float, float]], device, max_imbalance:
             key = ((v1, t1), gap, (v2, t2))
             if key not in cache:
                 cache[key] = fit(Pulse(abs(v1), t1, second_amplitude_ua=abs(v2), second_width_us=t2, gap_us=gap),
-                                 device, max_imbalance=max_imbalance)
+                                 device, max_imbalance=choice.max_imbalance)
             rep = cache[key]
-            b = None if rep.rounded.imbalance <= max_imbalance + _EPS else _usable(rep, max_imbalance)
-            if rep.rounded.imbalance > max_imbalance + _EPS and b is None:
-                result.left.append((name, "no exactly balanced pulse was found on the grid for "
-                                          f"{abs(v1):g} µA x {t1:g} µs then {abs(v2):g} µA x {t2:g} µs"))
-                return None
+            b = None
+            if rep.rounded.imbalance > choice.max_imbalance + _EPS:
+                b, why = _usable(rep, choice)
+                note = (name, f"{abs(v1):g} µA x {t1:g} µs then {abs(v2):g} µA x {t2:g} µs is left as it is: {why}")
+                if b is None and note not in result.left:  # this pulse stays; the others can still be fixed
+                    result.left.append(note)
             if b is None:
                 out += [["p", v1, t1]] + ([["z", gap]] if gap else []) + [["p", v2, t2]]
             else:
@@ -225,7 +250,7 @@ def _fix_rows(name: str, rows: List[Tuple[float, float]], device, max_imbalance:
     return [(0.0, t[1]) if t[0] == "z" else (t[1], t[2]) for t in out]
 
 
-def _fix_mcs(text: str, report: CheckReport, max_imbalance: float) -> FixResult:
+def _fix_mcs(text: str, report: CheckReport, choice: _Choice) -> FixResult:
     result = FixResult(text)
     lines = text.splitlines()
     blocks: Dict[str, List[int]] = {}  # channel -> line numbers of its data rows
@@ -249,7 +274,7 @@ def _fix_mcs(text: str, report: CheckReport, max_imbalance: float) -> FixResult:
             continue
         numbers = blocks.get(ch.channel, [])
         rows = [_row(lines[n].split("#", 1)[0].strip()) for n in numbers]
-        new = _fix_rows(ch.channel, rows, report.device, max_imbalance, result, cache)
+        new = _fix_rows(ch.channel, rows, report.device, choice, result, cache)
         if new is None:
             continue
         for n in numbers:
@@ -261,7 +286,7 @@ def _fix_mcs(text: str, report: CheckReport, max_imbalance: float) -> FixResult:
     return result
 
 
-def _fix_pat(text: str, report: CheckReport, max_imbalance: float) -> FixResult:
+def _fix_pat(text: str, report: CheckReport, choice: _Choice) -> FixResult:
     result = FixResult(text)
     ch = report.channels[0]
     if ch.status != "checked" or ch.balanced:
@@ -279,7 +304,7 @@ def _fix_pat(text: str, report: CheckReport, max_imbalance: float) -> FixResult:
         return result
     values = [float(x) for x in lines[1:]]
     rows = [(na / 1000, us) for na, us in zip(values[0::2], values[1::2])]
-    new = _fix_rows(ch.channel, rows, report.device, max_imbalance, result, {})
+    new = _fix_rows(ch.channel, rows, report.device, choice, result, {})
     if new is None:
         return result
     out = ["variable"]

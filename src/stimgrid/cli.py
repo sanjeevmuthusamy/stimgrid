@@ -306,6 +306,8 @@ def render_check(report: CheckReport, path: str) -> str:
             lines.append(_row("delivered", p.report.rounded, "file"))
             if not p.balanced and p.report.balanced is not None:
                 lines.append(_row("balanced", p.report.balanced, "file"))
+                for n, alt in enumerate(p.report.alternatives, 1):
+                    lines.append(_row(f"option {n}", alt, "file"))
             lines += _density(p.report.density)
             for i in p.report.issues:
                 if i.code != "SG201":
@@ -369,6 +371,8 @@ def _run_check(args: argparse.Namespace) -> int:
     options = dict(sample_rate_hz=args.sample_rate_hz, step_ua=args.step_ua, device=args.device,
                    range_ua=args.range_ua, max_imbalance=args.max_imbalance, electrode=_electrode(args))
     if not args.fix:
+        if args.max_charge_change is not None or args.use != "balanced":
+            raise CheckError("--max-charge-change and --use work with --fix")
         return _emit_check(check_file(args.file, args.kind, **options), args.file, args.format, args.strict)
     if os.path.exists(args.fix):
         if os.path.exists(args.file) and os.path.samefile(args.fix, args.file):
@@ -377,7 +381,8 @@ def _run_check(args: argparse.Namespace) -> int:
     with open(args.file, encoding="utf-8-sig") as fh:
         text = fh.read()
     report = check_text(text, args.kind, **options)
-    result = fix_text(text, args.kind, report=report, **options)
+    result = fix_text(text, args.kind, report=report, use=args.use, max_charge_change=args.max_charge_change,
+                      **options)
     if result.changed:
         with open(args.fix, "x", encoding="utf-8", newline="") as fh:  # "x": never overwrite
             fh.write(result.text)
@@ -468,6 +473,11 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--strict", action="store_true", help="treat warnings as failures (exit code 1)")
     c.add_argument("--fix", metavar="OUT", help="also write a copy with each unbalanced pulse replaced by its "
                                                 "nearest balanced one (OUT must not exist yet)")
+    c.add_argument("--max-charge-change", type=float, metavar="FRACTION",
+                   help="with --fix: leave a pulse as it is if fixing it would change its charge per phase by more "
+                        "than this, for example 0.05 for 5%%")
+    c.add_argument("--use", default="balanced", metavar="balanced|option-N",
+                   help="with --fix: write the nearest balanced pulse (default) or the option N that check lists")
     electrode(c)
 
     sub.add_parser("devices", help="list the built-in device presets")

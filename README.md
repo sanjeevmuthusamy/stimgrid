@@ -348,6 +348,9 @@ A-000:
             charge 0.97333 nC (+13.96% vs file), net 0.08667 nC, imbalance 8.9041%
   balanced  7.2 µA x 100 µs | gap 0 µs | 1.8 µA x 400 µs
             charge 0.72 nC (-15.70% vs file), net 0 nC, imbalance 0.0000%
+  option 1  7.2 µA x 133.333 µs | gap 0 µs | 1.8 µA x 533.333 µs
+            charge 0.96 nC (+12.40% vs file), net 0 nC, imbalance 0.0000%
+  ...
   WARNING SG106 width_us 117 becomes 133.333 after rounding (+14.0%)
   WARNING SG203 the balanced pulse changes charge per phase by -15.7%
   NOTE    SG204 exact balance at the rounded widths (133.333 µs and 466.667 µs) would need 2.086 µA on the second phase, between the 0.1 µA steps 2 and 2.1 µA
@@ -361,7 +364,8 @@ result: NOT OK
 - **in file** is what the file says; **delivered** is that pulse rounded to the device's steps, the way
   RHX and MC_Stimulus do it (nearest step, halves up). Here RHX turns 117 µs into 4 samples at
   30,000 samples/s, and the pulse leaves 0.087 nC behind every time, 8.7 nC over the train.
-- **balanced** is the nearest exactly balanced pulse, shown only when the delivered pulse is not balanced.
+- **balanced** is the nearest exactly balanced pulse, and **option 1-3** the next closest ones, shown only
+  when the delivered pulse is not balanced.
 - Channels that are off, use a shape stimgrid does not check (such as triphasic), or leave values out of
   the file (RHX then keeps what it already has) are listed but not checked.
 - It also flags what would stop the file working: in RHX, a phase over 5,000 µs, more than 256 pulses,
@@ -375,6 +379,8 @@ and 1 otherwise, so `stimgrid check` can run in a script before each experiment.
 |---|---|
 | `--format json` | The full result as JSON |
 | `--fix OUT` | Also write a corrected copy to OUT (see [Fix a file](#fix-a-file)) |
+| `--max-charge-change 0.05` | With `--fix`: leave a pulse as it is if fixing it would change its charge per phase by more than 5% |
+| `--use option-1` | With `--fix`: write option 1 instead of the nearest balanced pulse |
 | `--max-imbalance 0.001` | Accept up to 0.1% imbalance as balanced |
 | `--strict` | Also fail on warnings |
 | `--sample-rate-hz`, `--step-ua` | Intan RHX: only needed if the file leaves them out |
@@ -429,9 +435,28 @@ fix: wrote stim-balanced.xml (the original file is unchanged)
   the `vs file` figures, and load the new file in the stimulator's software to check its values before
   you use it.
 
+Two options control what is written:
+
+- `--max-charge-change 0.05` leaves a pulse as it is when its fix would change its charge per phase,
+  compared with the file, by more than 5%. Other pulses in the same file are still fixed, and the
+  corrected copy then says it is not fully balanced. With the example above:
+
+  ```
+  fix: nothing was changed, so no file was written
+    not fixed: A-000: the balanced pulse would change charge per phase by -15.7%, more than the 5.0% allowed
+  ```
+
+- `--use option-1` writes option 1 (here +12.4% charge) instead of the nearest balanced pulse. The
+  options are the ones `check` lists; `--use option-2` and `option-3` work the same way.
+
+The [browser page](https://sanjeevmuthusamy.github.io/stimgrid/) has a **Check a file** tab that does
+the same: choose a file, see the check, and download the corrected copy. The file is read in the
+browser and is not uploaded.
+
 A PlexStim pattern is fixed at its own resolution, whole nA and µs, as it is checked, so a fixed pattern
 can differ from the original by a few nA, below the hardware's resolution of about 30 nA. In Python,
-`fix_text(text)` returns the corrected text, the changes and the new check.
+`fix_text(text, max_charge_change=0.05, use="balanced")` returns the corrected text, the changes and
+the new check.
 
 ## Whole protocols
 

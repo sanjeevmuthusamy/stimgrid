@@ -8,6 +8,13 @@
   Only unbalanced pulses change; in MC_Stimulus and PlexStim files the rest after a fixed pulse is
   adjusted so the next pulse starts on time. Pulses that cannot be fixed are left as they were, with
   the reason, and the new file is checked again before it is reported.
+- `--max-charge-change FRACTION` with `--fix`: a pulse whose fix would change its charge per phase by
+  more than this (compared with the file) is left as it is, with the reason; other pulses are still
+  fixed. `--use option-N` writes option N instead of the nearest balanced pulse.
+- `stimgrid check` now lists options 1-3 after the balanced pulse, as `quick` does.
+- Browser page: a **Check a file** tab. Choose an RHX, MC_Stimulus or PlexStim file, see the check and
+  download the corrected copy; the file is read in the browser and not uploaded. The tab appears once
+  the page loads a stimgrid version that has `fix_text`.
 - Wording: the README, package description, CITATION.cff and Zenodo metadata now say stimgrid reports
   the pulse after rounding to the device's steps, rather than what is "actually delivered"; electrode
   and hardware effects are not modelled.
