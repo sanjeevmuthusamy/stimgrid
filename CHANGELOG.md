@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 - `stimgrid check FILE --fix OUT` and `fix_text()` in Python: write a corrected copy of an Intan RHX,
   MC_Stimulus ASCII or PlexStim `variable` file, with each unbalanced pulse replaced by its nearest
